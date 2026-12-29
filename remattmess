@@ -26,6 +26,9 @@ import os
 import sys
 import logging
 import argparse
+import base64
+import re
+import shutil
 import tempfile
 
 from email import message_from_binary_file
@@ -33,17 +36,6 @@ from subprocess import check_output
 from shlex import quote
 
 VERSION = "0.7"
-
-def backup_attach(msg, msg_filename):
-    dirname = "%s.backup" % msg_filename
-    os.mkdir(dirname)
-    for part in msg.walk():
-        filename = part.get_filename()
-        if filename:
-            fp = open(os.path.join(dirname, filename),'wb')
-            fp.write(part.get_payload(decode=True))
-            fp.close()
-    return
 
 def is_attachment(part):
     """Return True for parts to zero, False for message body parts."""
@@ -62,15 +54,55 @@ def is_attachment(part):
         return False
     return disposition == 'inline' or bool(part.get('Content-ID'))
 
-def zero_attachments(msg):
-    """Zero attachment payloads in place, preserving their headers."""
-    attach_list = []
-    for part in msg.walk():
-        if not is_attachment(part):
-            continue
-        attach_list.append(part.get_filename() or "(no name)")
-        part.set_payload("")
-    return attach_list
+def iter_attachments(msg):
+    """Treat an attached email as a single attachment, including its contents."""
+    if is_attachment(msg):
+        yield msg
+    elif msg.is_multipart():
+        for part in msg.get_payload():
+            yield from iter_attachments(part)
+
+def backup_name(part, index):
+    """Keep names local to the backup directory and distinguish duplicates."""
+    name = (part.get_filename() or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = re.sub(r'[\x00-\x1f<>:"|?*]', "_", name).rstrip(" .")
+    if not name or len(os.fsencode(name)) > 240:
+        name = "attachment"
+    return "%03d-%s" % (index, name)
+
+def backup_data(part):
+    """Decode a file attachment or serialize an attached message."""
+    data = part.get_payload(decode=True)
+    if part.defects:
+        raise ValueError("Invalid MIME data in attachment")
+    if data is not None:
+        return data
+
+    # The email parser represents attached emails as a list of one message,
+    # even when the message itself is still base64 encoded.
+    if part.get_content_type() in ("message/rfc822", "message/global"):
+        nested = part.get_payload(0).as_bytes()
+        encoding = part.get("Content-Transfer-Encoding", "7bit").strip().lower()
+        if encoding == "base64":
+            return base64.b64decode(b"".join(nested.split()), validate=True)
+        if encoding not in ("7bit", "8bit", "binary"):
+            raise ValueError("Unsupported encoding for attached email")
+        return nested
+    return part.as_bytes()
+
+def backup_attachments(parts, dirname):
+    """Finish the entire backup before clearing any payloads."""
+    os.mkdir(dirname, 0o700)
+    try:
+        for index, part in enumerate(parts, 1):
+            path = os.path.join(dirname, backup_name(part, index))
+            with open(path, "xb") as fp:
+                fp.write(backup_data(part))
+                fp.flush()
+                os.fsync(fp.fileno())
+    except BaseException:
+        shutil.rmtree(dirname)
+        raise
 
 def write_msg(msg, msg_filename):
     """Write message to a temporary file and atomically replace the original."""
@@ -120,11 +152,12 @@ def update():
 
 def main(args):
     parser = argparse.ArgumentParser( description="REMove ATTachments from MESSage", formatter_class=argparse.RawDescriptionHelpFormatter )
+    parser.add_argument( "-b", "--backup", action="store_true", help="save attachments to FILE.backup before clearing them" )
     parser.add_argument( "-d", "--debug", action = "store_true", dest = "debug", default = False,  help = "debug output" )
     parser.add_argument( "-u", "--update", action = "store_true", dest = "update", default = False,  help = "update script" )
     parser.add_argument( "message", type = str,  nargs = "?", metavar = "FILE", help = "message (file .eml or .msg) for remove" )
     parser.add_argument( "-v", "--version", action = "version", help = "show version", version = VERSION )
-    args = parser.parse_args()
+    args = parser.parse_args(args[1:])
 
     msg_filename = args.message
     log_level = logging.DEBUG if args.debug else logging.INFO
@@ -148,11 +181,21 @@ def main(args):
 
     logging.info("Start 'remattmess'. File: %s" % msg_filename)
     logging.debug( "File size 'before': %i KB" % ( os.path.getsize( msg_filename ) / 1024 ) )
-    attach_list = zero_attachments(msg)
-    if attach_list == []:
+    attachments = list(iter_attachments(msg))
+    if not attachments:
         logging.info( "The message has no attachments." )
         return 0
-    logging.debug( "Attachments to zeroing: %s" % ", ".join( attach_list ) )
+    if args.backup:
+        try:
+            backup_attachments(attachments, msg_filename + ".backup")
+        except Exception as e:
+            logging.error("Unable to back up attachments: %s", e)
+            print("Unable to back up attachments:", e, file=sys.stderr)
+            return 1
+    names = [part.get_filename() or "(no name)" for part in attachments]
+    logging.debug("Attachments to zeroing: %s", ", ".join(names))
+    for part in attachments:
+        part.set_payload("")
     try:
         write_msg(msg, msg_filename)
         logging.debug( "File size 'after': %i KB" % ( os.path.getsize( msg_filename ) / 1024 ) )

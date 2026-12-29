@@ -4,6 +4,7 @@ __pycache__/
 *~
 *.msg
 *.eml
+*.backup/
 *.spec
 dist/
 build/
